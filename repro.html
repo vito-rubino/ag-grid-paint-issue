@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>AG Grid – flex columns painted with stale widths after a container resize</title>
+    <style>
+      * { box-sizing: border-box; }
+      body { font-family: system-ui, sans-serif; margin: 0; background: #eceff1; }
+      header { padding: 10px 16px; background: #263238; color: #fff; display: flex; flex-wrap: wrap; gap: 14px; align-items: center; }
+      header h1 { font-size: 15px; margin: 0 12px 0 0; }
+      header label, header button { font-size: 13px; }
+      header button { padding: 6px 12px; cursor: pointer; }
+      #counter { margin-left: auto; font-weight: bold; padding: 4px 10px; border-radius: 4px; background: #2e7d32; }
+      #counter.bad { background: #c62828; color: #fff; }
+
+      /* App-like layout: a side panel next to the grid, collapsed in one step (no transition). */
+      .app { display: flex; height: 470px; gap: 12px; padding: 12px; }
+      .side { width: 420px; flex: 0 0 auto; background: #fff; border-radius: 6px; padding: 12px; overflow: hidden; }
+      .app.collapsed .side { display: none; }
+      .main { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; }
+      #host { flex: 1 1 0; min-height: 0; }
+
+      /* Everything that is NOT a column is painted red, so the frame where the
+         columns do not match the viewport shows a red band (widening) or cut-off
+         columns (narrowing). In a real app this area is the grid background. */
+      #host .ag-root-wrapper,
+      #host .ag-root,
+      #host .ag-header,
+      #host .ag-header-viewport,
+      #host .ag-header-container,
+      #host .ag-header-row,
+      #host .ag-body,
+      #host .ag-body-viewport,
+      #host .ag-center-cols-viewport,
+      #host .ag-center-cols-container,
+      #host .ag-grid-viewport,
+      #host .ag-grid-scrollable-area,
+      #host .ag-grid-pinned-top-rows,
+      #host .ag-grid-container-wrapper,
+      #host .ag-grid-scrolling-rows,
+      #host .ag-grid-scrolling-container,
+      #host .ag-grid-scrolling-cells { background-color: #ff1744 !important; }
+      /* Rows are transparent (in v36 a row spans the whole viewport); only cells are opaque. */
+      #host .ag-row, #host .ag-row::before, #host .ag-row::after,
+      #host .ag-header-row::before, #host .ag-header-row::after { background-color: transparent !important; }
+      #host .ag-cell { background-color: #fff !important; }
+      #host .ag-row-odd .ag-cell { background-color: #f5f7fa !important; }
+      #host .ag-header-cell { background-color: #cfd8dc !important; font-weight: 600; }
+
+      .badge { display: inline-block; padding: 0 8px; border-radius: 10px; background: #1565c0; color: #fff; font-size: 12px; line-height: 20px; }
+      .log { margin: 0 12px 12px; }
+      pre { background: #fff; padding: 8px; height: 150px; overflow: auto; margin: 4px 0 0; font-size: 12px; }
+      .bad { color: #c62828; font-weight: bold; }
+      .ok { color: #2e7d32; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>AG Grid <span id="version"></span></h1>
+      <button id="toggle">Toggle side panel</button>
+      <label><input type="checkbox" id="auto" /> Auto-toggle every 700 ms</label>
+      <label>Simulated app work after the layout change
+        <select id="work">
+          <option value="0">0 ms (bare grid)</option>
+          <option value="30">30 ms</option>
+          <option value="80" selected>80 ms (typical in our app)</option>
+          <option value="150">150 ms</option>
+        </select>
+      </label>
+      <label><input type="checkbox" id="workaround" /> Apply workaround</label>
+      <span id="counter">stale frames painted: 0</span>
+    </header>
+
+    <div class="app" id="app">
+      <aside class="side">
+        <strong>Side panel (e.g. navigation tree)</strong>
+        <p>Collapsing this panel (as when switching to edit mode) widens the grid by ~430 px in a single step.</p>
+        <p>Watch the right side of the grid: for one painted frame the flex columns keep their old widths, showing a <b style="color:#ff1744">red band</b> when the grid gets wider and cut-off columns when it gets narrower.</p>
+      </aside>
+      <section class="main"><div id="host"></div></section>
+    </div>
+
+    <div class="log">
+      Frames recorded just before paint (<code>ResizeObserver</code> callback = after layout, before paint):
+      <pre id="log"></pre>
+    </div>
+
+    <script>
+      // Version: ?v=33.3.2 (default), ?v=34.2.0, ?v=36.3.0 ...
+      const params = new URLSearchParams(location.search);
+      const version = params.get('v') || '33.3.2';
+      document.getElementById('version').textContent = version;
+      const script = document.createElement('script');
+      script.src = `https://cdn.jsdelivr.net/npm/ag-grid-community@${version}/dist/ag-grid-community.min.js`;
+      script.onload = start;
+      document.head.appendChild(script);
+
+      function start() {
+        if (agGrid.ModuleRegistry && agGrid.AllCommunityModule) {
+          agGrid.ModuleRegistry.registerModules([agGrid.AllCommunityModule]);
+        }
+        const host = document.getElementById('host');
+        const app = document.getElementById('app');
+        const log = document.getElementById('log');
+        const counter = document.getElementById('counter');
+        const workSelect = document.getElementById('work');
+        const workaround = document.getElementById('workaround');
+        if (params.has('work')) workSelect.value = params.get('work');
+        if (params.get('workaround') === '1') workaround.checked = true;
+
+        const flexes = { name: 2, description: 3, type: 1, dataType: 1, valueType: 1, value: 2, unit: 1, owner: 1, status: 1 };
+        const columnDefs = Object.entries(flexes).map(([field, flex]) => ({
+          field,
+          flex,
+          cellRenderer: field === 'status' ? (p) => `<span class="badge">${p.value}</span>` : undefined,
+        }));
+        const rowData = Array.from({ length: 60 }, (_, i) => ({
+          name: `Property ${i + 1}`,
+          description: `Description of property ${i + 1}`,
+          type: i % 3 ? 'Default' : 'Class',
+          dataType: ['Text', 'Numeric', 'Indicator'][i % 3],
+          valueType: 'Single',
+          value: (i * 37) % 1000,
+          unit: ['kg', 'mm', '-'][i % 3],
+          owner: 'Reactor',
+          status: i % 4 ? 'Active' : 'Draft',
+        }));
+
+        // --- App simulation + optional workaround --------------------------------
+        // Created before the grid, so its callback runs before AG Grid's own
+        // ResizeObserver callback in the same frame.
+        let lastWidth = null;
+        let api;
+        const viewportEl = () => host.querySelector('.ag-center-cols-viewport, .ag-grid-viewport');
+        new ResizeObserver(() => {
+          const width = host.clientWidth;
+          if (lastWidth === null || width === lastWidth) return void (lastWidth = width);
+          lastWidth = width;
+
+          if (workaround.checked && api) applyFlexWidthsNow();
+
+          // Real apps re-render after a layout change (React commit, cell
+          // renderers, etc.). That work runs in the next frame, BEFORE AG Grid's
+          // deferred flex pass, so the stale frame stays on screen meanwhile.
+          const work = Number(workSelect.value);
+          if (work > 0) requestAnimationFrame(() => { const end = performance.now() + work; while (performance.now() < end); });
+        }).observe(host);
+
+        // Workaround: compute the flex widths for the new viewport width and apply
+        // them before paint (simplified: no min/max widths in this demo).
+        function applyFlexWidthsNow() {
+          const total = viewportEl().clientWidth;
+          const cols = api.getAllDisplayedColumns();
+          const flexSum = cols.reduce((s, c) => s + (c.getFlex() || 0), 0);
+          let used = 0, ideal = 0;
+          const widths = cols.map((c, i) => {
+            ideal += (total * (c.getFlex() || 0)) / flexSum;
+            const w = i === cols.length - 1 ? total - used : Math.round(ideal - used);
+            used += w;
+            return { key: c, newWidth: w };
+          });
+          api.setColumnWidths(widths, true, 'flex');
+        }
+
+        api = agGrid.createGrid(host, { columnDefs, rowData, suppressColumnVirtualisation: true });
+
+        // --- Measurement ----------------------------------------------------------
+        let staleTotal = 0;
+        const measure = () => {
+          const vp = viewportEl();
+          const cells = [...host.querySelectorAll('.ag-row[row-index="0"] .ag-cell')];
+          const columnsTotal = Math.round(cells.reduce((s, c) => s + c.getBoundingClientRect().width, 0));
+          return { viewport: vp.clientWidth, columnsTotal };
+        };
+        const record = (label) => {
+          const frames = [];
+          const observer = new ResizeObserver(() => {
+            const m = measure();
+            const last = frames[frames.length - 1];
+            if (!last || last.viewport !== m.viewport || last.columnsTotal !== m.columnsTotal) frames.push({ ...m, t: Math.round(performance.now() - t0) });
+          });
+          const t0 = performance.now();
+          const tick = () => {
+            observer.unobserve(document.body);
+            observer.observe(document.body);
+            if (performance.now() - t0 < 450) requestAnimationFrame(tick);
+            else {
+              observer.disconnect();
+              const lines = frames.map((f) => {
+                const stale = Math.abs(f.viewport - f.columnsTotal) > 2;
+                if (stale) staleTotal++;
+                return `<span class="${stale ? 'bad' : 'ok'}">  +${f.t}ms viewport=${f.viewport}px, columns=${f.columnsTotal}px${stale ? '  <- painted with stale column widths' : ''}</span>`;
+              });
+              log.innerHTML = `${label}\n${lines.join('\n')}\n` + log.innerHTML;
+              counter.textContent = `stale frames painted: ${staleTotal}`;
+              counter.classList.toggle('bad', staleTotal > 0);
+            }
+          };
+          requestAnimationFrame(tick);
+        };
+
+        const toggle = () => {
+          const collapsing = !app.classList.contains('collapsed');
+          record(`--- side panel ${collapsing ? 'collapsed (grid wider)' : 'expanded (grid narrower)'}${workaround.checked ? ' [workaround on]' : ''}`);
+          requestAnimationFrame(() => app.classList.toggle('collapsed'));
+        };
+        document.getElementById('toggle').onclick = toggle;
+        let timer = null;
+        document.getElementById('auto').onchange = (e) => {
+          clearInterval(timer);
+          if (e.target.checked) timer = setInterval(toggle, 700);
+        };
+        workaround.onchange = () => { staleTotal = 0; counter.textContent = 'stale frames painted: 0'; counter.classList.remove('bad'); };
+      }
+    </script>
+  </body>
+</html>
